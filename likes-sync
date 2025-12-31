@@ -1,0 +1,143 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/likes-sync"
+CONFIG_FILE="$CONFIG_DIR/config"
+SCRAPER_FILE="$CONFIG_DIR/scraper.js"
+LOG_FILE="$CONFIG_DIR/sync.log"
+
+log() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"
+}
+
+die() {
+  log "ERROR: $*"
+  exit 1
+}
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  die "Config file not found: $CONFIG_FILE"
+fi
+source "$CONFIG_FILE"
+
+OUTPUT_DIR="${OUTPUT_DIR:-$HOME/data/agent-reflection/twitter/likes}"
+LIKES_URL="${LIKES_URL:-https://x.com/nicopreme/likes}"
+MAX_LIKES="${MAX_LIKES:-500}"
+PAGE_LOAD_WAIT="${PAGE_LOAD_WAIT:-5}"
+SCROLL_INTERVAL="${SCROLL_INTERVAL:-600}"
+SCROLL_STEP="${SCROLL_STEP:-1500}"
+MAX_UNCHANGED="${MAX_UNCHANGED:-12}"
+
+mkdir -p "$OUTPUT_DIR"
+
+TODAY=$(date '+%Y-%m-%d')
+OUTPUT_FILE="$OUTPUT_DIR/likes-$TODAY.json"
+TEMP_DOWNLOAD="$HOME/Downloads/likes-sync-temp.json"
+
+log "Starting likes sync"
+log "Output: $OUTPUT_FILE"
+
+get_stop_url() {
+  local latest_file
+  latest_file=$(ls -t "$OUTPUT_DIR"/*likes*.json 2>/dev/null | head -1 || true)
+  if [[ -n "$latest_file" && -f "$latest_file" ]]; then
+    echo "Using reference file: $latest_file" >> "$LOG_FILE"
+    python3 -c "
+import json
+with open('$latest_file') as f:
+    data = json.load(f)
+if data and len(data) > 0 and 'postUrl' in data[0]:
+    print(data[0]['postUrl'])
+else:
+    print('')
+" 2>/dev/null || echo ""
+  else
+    echo "No previous likes file found, will scrape up to max" >> "$LOG_FILE"
+    echo ""
+  fi
+}
+
+if ! pgrep -x "Google Chrome" > /dev/null; then
+  log "Launching Chrome..."
+  open -a "Google Chrome"
+  sleep 3
+fi
+
+if ! command -v surf &> /dev/null; then
+  die "surf CLI not found. Install surf-cli first."
+fi
+
+log "Navigating to likes..."
+surf tab.new "$LIKES_URL" 2>/dev/null || die "Failed to navigate"
+sleep "$PAGE_LOAD_WAIT"
+
+STOP_URL=$(get_stop_url)
+if [[ -n "$STOP_URL" ]]; then
+  log "Will stop at: $STOP_URL"
+else
+  log "No stop URL, will scrape up to $MAX_LIKES"
+fi
+
+log "Injecting scraper config..."
+surf js "window.__scraperConfig = { maxLikes: $MAX_LIKES, stopUrl: '$STOP_URL', scrollInterval: $SCROLL_INTERVAL, scrollStep: $SCROLL_STEP, maxUnchanged: $MAX_UNCHANGED }" || die "Failed to set config"
+
+log "Starting scraper..."
+surf js --file "$SCRAPER_FILE" 2>/dev/null || die "Failed to inject scraper"
+
+log "Waiting for completion..."
+MAX_WAIT=300
+WAITED=0
+while true; do
+  RESULT=$(surf js "return {c: window.__likeScraper.complete, n: window.__likeScraper.tweets.length, r: window.__likeScraper.stoppedReason}" 2>/dev/null)
+  COMPLETE=$(echo "$RESULT" | grep -o '"c": true' || true)
+  COUNT=$(echo "$RESULT" | grep -o '"n": [0-9]*' | grep -o '[0-9]*' || echo "0")
+  
+  if [[ -n "$COMPLETE" ]]; then
+    REASON=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('r','unknown'))" 2>/dev/null || echo "unknown")
+    log "Scraper complete: $COUNT likes. Reason: $REASON"
+    break
+  fi
+  
+  if [[ $WAITED -ge $MAX_WAIT ]]; then
+    log "Timeout after ${MAX_WAIT}s with $COUNT likes"
+    break
+  fi
+  
+  sleep 5
+  WAITED=$((WAITED + 5))
+done
+
+if [[ "$COUNT" -eq 0 ]]; then
+  log "No new likes found"
+  exit 0
+fi
+
+log "Downloading $COUNT likes..."
+rm -f "$TEMP_DOWNLOAD"
+
+surf js "
+var data = window.__likeScraper.tweets;
+var blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
+var url = URL.createObjectURL(blob);
+var a = document.createElement('a');
+a.href = url;
+a.download = 'likes-sync-temp.json';
+document.body.appendChild(a);
+a.click();
+document.body.removeChild(a);
+URL.revokeObjectURL(url);
+return 'Download triggered';
+" 2>/dev/null
+
+sleep 3
+
+if [[ ! -f "$TEMP_DOWNLOAD" ]]; then
+  die "Download failed - file not found at $TEMP_DOWNLOAD"
+fi
+
+mv "$TEMP_DOWNLOAD" "$OUTPUT_FILE"
+log "Saved to: $OUTPUT_FILE"
+
+FINAL_COUNT=$(python3 -c "import json; print(len(json.load(open('$OUTPUT_FILE'))))")
+log "Sync complete: $FINAL_COUNT likes saved"

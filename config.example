@@ -1,0 +1,7 @@
+OUTPUT_DIR="$HOME/data/agent-reflection/twitter/likes"
+LIKES_URL="https://x.com/nicopreme/likes"
+MAX_LIKES=500
+PAGE_LOAD_WAIT=5
+SCROLL_INTERVAL=600
+SCROLL_STEP=1500
+MAX_UNCHANGED=12
